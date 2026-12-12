@@ -1,17 +1,18 @@
 import { beforeEach, expect, it } from "vitest";
 import { createGithubSyncProvider } from "./sync";
-import type { SyncProvider } from "@tau/plugins/sync";
 
 const objects = new Map<string, { content: string; sha: string }>();
 const requests: { method: string; path: string; sha?: string }[] = [];
-let provider: SyncProvider;
+let provider: ReturnType<typeof createGithubSyncProvider>;
 let failure = 0;
 let revision = 0;
+let conflict: "branch" | "file" | undefined;
 beforeEach(() => {
   objects.clear();
   requests.length = 0;
   failure = 0;
   revision = 0;
+  conflict = undefined;
   provider = createGithubSyncProvider(
     {
       owner: "owner",
@@ -37,6 +38,17 @@ beforeEach(() => {
       if (body) {
         expect(body.branch).toBe("feature/test");
         if (existing && body.sha !== existing.sha) return reply(422);
+        if (init?.method === "DELETE") {
+          if (!existing) return reply(404);
+          if (conflict) {
+            if (conflict === "file") existing.sha = String(++revision);
+            conflict = undefined;
+            return reply(409);
+          }
+          if (path.endsWith("/denied")) return reply(403);
+          objects.delete(path);
+          return reply(200);
+        }
         objects.set(path, { content: body.content, sha: String(++revision) });
         return reply(existing ? 200 : 201);
       }
@@ -117,4 +129,28 @@ it("大文件存在性使用元数据读取，内容读取选择 raw 媒体类�
   const count = requests.length;
   expect(await provider.fileExists("a.bin")).toBe(true);
   expect(requests.slice(count)).toHaveLength(1);
+});
+
+it("整批路径验证在首个删除前完成，不能越界或超过 256 项", async () => {
+  for (const name of ["../x", "a/./b", "/x", "x/", "a//b", "a\\b", "%2e%2e/x", "x\0"]) {
+    await expect(provider.deleteObjects(["safe", name])).rejects.toThrow("REPLICA_DELETE_INVALID");
+  }
+  await expect(
+    provider.deleteObjects(Array.from({ length: 257 }, (_, i) => String(i)))
+  ).rejects.toThrow("REPLICA_DELETE_INVALID");
+  expect(requests).toEqual([]);
+});
+
+it("按分支和原 SHA 删除，分支冲突重读，目标变化则保留新文件", async () => {
+  await provider.uploadFile("a", new Uint8Array([1]));
+  await provider.uploadFile("b", new Uint8Array([2]));
+  conflict = "branch";
+  expect(await provider.deleteObjects(["a", "missing"])).toEqual({ deleted: ["a", "missing"] });
+  expect(await provider.fileExists("a")).toBe(false);
+  conflict = "file";
+  await expect(provider.deleteObjects(["b"])).rejects.toThrow("REPLICA_DELETE_CONFLICT");
+  expect(await provider.fileExists("b")).toBe(true);
+  await provider.uploadFile("denied", new Uint8Array([3]));
+  await expect(provider.deleteObjects(["denied"])).rejects.toThrow("REPLICA_DELETE_FORBIDDEN");
+  expect(await provider.fileExists("denied")).toBe(true);
 });

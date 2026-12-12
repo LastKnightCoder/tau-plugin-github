@@ -23,7 +23,7 @@ pnpm test
 pnpm build
 ```
 
-产物dist/tau.sync-github-0.1.0.zip。src/index.tsx注册同步配置表单与五方法提供方，src/sync.ts通过context.fetch调用Contents API；只有main.js渲染入口，无Node后台或额外SDK扩展。
+产物dist/tau.sync-github-<版本>.zip。src/index.tsx注册同步配置表单与同步提供方，src/sync.ts通过context.fetch调用Contents API；只有main.js渲染入口，无Node后台或额外SDK扩展。
 
 普通PUT先GET取得SHA，条件创建不查询也不携带SHA。读取Base64、递归目录及Git SHA元信息保留；只有404视为空目录或不存在。上传失败返回false，其他错误抛出，提交状态由客户端按快照协议确认。每次请求保留五分钟超时，宿主fetch与插件生命周期绑定。
 

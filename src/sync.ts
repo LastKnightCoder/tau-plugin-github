@@ -1,5 +1,21 @@
 import type { JsonValue, RemoteFileInfo, SyncProvider } from "@tau/plugins/sync";
 
+function deletionNames(names: readonly string[], prefix: string) {
+  if (!Array.isArray(names) || names.length > 256 || new Set(names).size !== names.length)
+    throw new Error("REPLICA_DELETE_INVALID");
+  for (const name of prefix ? [prefix, ...names] : names) {
+    if (
+      typeof name !== "string" ||
+      !name ||
+      name.length > 4096 ||
+      /[\\:%?#\u0000-\u001f\u007f]/.test(name) ||
+      name.split("/").some(part => !part || part === "." || part === "..")
+    )
+      throw new Error("REPLICA_DELETE_INVALID");
+  }
+  return [...names];
+}
+
 interface Config {
   token: string;
   owner: string;
@@ -56,14 +72,15 @@ class GithubSyncProvider implements SyncProvider {
   private async request(
     path: string,
     body?: Record<string, string>,
-    objectOnly = false
+    objectOnly = false,
+    method = body ? "PUT" : "GET"
   ): Promise<Entry | Entry[]> {
     const url = new URL(
       `https://api.github.com/repos/${encodeURIComponent(this.config.owner)}/${encodeURIComponent(this.config.repo)}/contents${path ? "/" + path.split("/").map(encodeURIComponent).join("/") : ""}`
     );
     if (!body) url.searchParams.set("ref", this.config.branch);
     const response = await this.fetch(url, {
-      method: body ? "PUT" : "GET",
+      method,
       headers: {
         Authorization: `token ${this.config.token}`,
         "Content-Type": "application/json",
@@ -79,6 +96,46 @@ class GithubSyncProvider implements SyncProvider {
       });
     }
     return response.json();
+  }
+  private pending: Promise<unknown> = Promise.resolve();
+  private write<T>(task: () => Promise<T>) {
+    const result = this.pending.then(task, task);
+    this.pending = result;
+    return result;
+  }
+  private async remove(name: string) {
+    const path = this.path(name);
+    let sha: string | undefined;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const entry = await this.request(path, undefined, true);
+        if (Array.isArray(entry) || entry.type !== "file" || entry.path !== path || !entry.sha)
+          throw new Error("REPLICA_DELETE_INVALID");
+        // 分支上其他文件的提交可以重试，目标内容变化后不能沿用旧删除授权。
+        if (sha && sha !== entry.sha) throw new Error("REPLICA_DELETE_CONFLICT");
+        sha = entry.sha;
+        await this.request(
+          path,
+          { message: "Delete " + name, branch: this.config.branch, sha },
+          false,
+          "DELETE"
+        );
+        return;
+      } catch (error) {
+        if (isMissing(error)) return;
+        const status =
+          error && typeof error === "object" ? Reflect.get(error, "status") : undefined;
+        if (status === 403) throw new Error("REPLICA_DELETE_FORBIDDEN");
+        if (attempt >= 2 || (status !== 409 && status !== 422)) throw error;
+      }
+    }
+  }
+  async deleteObjects(names: readonly string[]) {
+    const deleted = deletionNames(names, this.prefix);
+    return this.write(async () => {
+      for (const name of deleted) await this.remove(name);
+      return { deleted };
+    });
   }
   private async put(name: string, bytes: Uint8Array, createOnly: boolean) {
     try {
@@ -105,10 +162,10 @@ class GithubSyncProvider implements SyncProvider {
     }
   }
   uploadFile(name: string, bytes: Uint8Array) {
-    return this.put(name, bytes, false);
+    return this.write(() => this.put(name, bytes, false));
   }
   createFileIfAbsent(name: string, bytes: Uint8Array) {
-    return this.put(name, bytes, true);
+    return this.write(() => this.put(name, bytes, true));
   }
   async downloadFile(name: string): Promise<Uint8Array> {
     const path = this.path(name);
@@ -140,6 +197,48 @@ class GithubSyncProvider implements SyncProvider {
       throw error;
     }
   }
+  // Contents API 截断目录时按层读取非递归 Git tree，不能把第一页当成完整结果。
+  private async directory(path: string) {
+    const result = await this.request(path);
+    if (!Array.isArray(result)) return [result];
+    if (result.length < 1000) return result;
+    let ref = this.config.branch;
+    const parts = path ? path.split("/") : [];
+    for (;;) {
+      const response = await this.fetch(
+        "https://api.github.com/repos/" +
+          encodeURIComponent(this.config.owner) +
+          "/" +
+          encodeURIComponent(this.config.repo) +
+          "/git/trees/" +
+          encodeURIComponent(ref),
+        {
+          headers: {
+            Authorization: "token " + this.config.token,
+            Accept: "application/vnd.github+json",
+          },
+          signal: AbortSignal.timeout(300000),
+        }
+      );
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => undefined);
+        throw new Error("GitHub目录读取失败：" + response.status);
+      }
+      const data: { tree: Entry[]; truncated: boolean } = await response.json();
+      if (data.truncated || !Array.isArray(data.tree)) throw new Error("SYNC_LIST_INVALID");
+      const part = parts.shift();
+      if (!part)
+        return data.tree.map(item => ({
+          ...item,
+          name: item.path,
+          path: path ? path + "/" + item.path : item.path,
+          type: item.type === "tree" ? "dir" : item.type === "blob" ? "file" : item.type,
+        }));
+      const directory = data.tree.find(item => item.type === "tree" && item.path === part);
+      if (!directory?.sha) throw new Error("SYNC_LIST_INVALID");
+      ref = directory.sha;
+    }
+  }
   async listFiles(prefix = ""): Promise<RemoteFileInfo[]> {
     const queue = [this.path(prefix).replace(/\/+$/, "")];
     const visited = new Set<string>();
@@ -149,8 +248,12 @@ class GithubSyncProvider implements SyncProvider {
       if (visited.has(current)) continue;
       visited.add(current);
       try {
-        const result = await this.request(current);
-        for (const item of Array.isArray(result) ? result : [result]) {
+        for (const item of await this.directory(current)) {
+          if (
+            (current && item.path !== current && !item.path.startsWith(current + "/")) ||
+            item.path.split("/").some(part => !part || part === "." || part === "..")
+          )
+            continue;
           if (item.type === "dir") queue.push(item.path);
           else if (item.type === "file") {
             const path =
@@ -172,9 +275,6 @@ class GithubSyncProvider implements SyncProvider {
     return files;
   }
 }
-export function createGithubSyncProvider(
-  config: JsonValue,
-  fetch: typeof globalThis.fetch
-): SyncProvider {
+export function createGithubSyncProvider(config: JsonValue, fetch: typeof globalThis.fetch) {
   return new GithubSyncProvider(parse(config), fetch);
 }
