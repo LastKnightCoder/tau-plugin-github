@@ -11,9 +11,10 @@ export default definePlugin({
   create: () => ({
     activate(context) {
       context.sync.register({
+        ...{ background: "scoped-fetch-v1" as const },
         id: context.pluginId,
         name: "GitHub",
-        create: config => createGithubSyncProvider(config, context.fetch),
+        create: (config, sessionFetch = context.fetch) => createGithubSyncProvider(config, sessionFetch),
       });
       context.settings.register({
         id: "sync",
