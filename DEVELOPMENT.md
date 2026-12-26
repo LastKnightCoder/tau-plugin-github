@@ -23,8 +23,10 @@ pnpm test
 pnpm build
 ```
 
-产物dist/tau.sync-github-<版本>.zip。src/index.tsx注册同步配置表单与同步提供方，src/sync.ts通过context.fetch调用Contents API；只有main.js渲染入口，无Node后台或额外SDK扩展。
+产物dist/tau.sync-github-<版本>.zip。src/index.tsx注册同步配置表单与同步提供方，src/sync.ts通过context.fetch读写单个文件，批量删除使用 Git Data API；只有main.js渲染入口，无Node后台或额外SDK扩展。
 
 普通PUT先GET取得SHA，条件创建不查询也不携带SHA。读取Base64、递归目录及Git SHA元信息保留；只有404视为空目录或不存在。上传失败返回false，其他错误抛出，提交状态由客户端按快照协议确认。每次请求保留五分钟超时，宿主fetch与插件生命周期绑定。
+
+删除与上传共用写队列。每批根据当前分支提交读取相关目录，只删除明确指定的普通文件，以原树为基础创建一次提交并快进分支。遇到并发更新时重新核对文件摘要，目标内容已变或原本缺失的文件出现时拒绝整批删除。请求限流按退避处理，权限不足才报告禁止删除。
 
 测试用隔离Contents API验证分支、认证、中文和空格路径、二进制、SHA覆盖及条件写入竞争。真实Electron与迁移验收由客户端的sync-storage脚本执行，不访问用户仓库或真实配置。同步任务、资源调度、重试和冲突处理由客户端负责，不按插件身份添加特殊调度。

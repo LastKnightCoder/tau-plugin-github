@@ -1,4 +1,5 @@
 import type { JsonValue, RemoteFileInfo, SyncProvider } from "@tau/plugins/sync";
+import { deleteGithubFiles } from "./git-delete";
 
 function deletionNames(names: readonly string[], prefix: string) {
   if (!Array.isArray(names) || names.length > 256 || new Set(names).size !== names.length)
@@ -72,15 +73,14 @@ class GithubSyncProvider implements SyncProvider {
   private async request(
     path: string,
     body?: Record<string, string>,
-    objectOnly = false,
-    method = body ? "PUT" : "GET"
+    objectOnly = false
   ): Promise<Entry | Entry[]> {
     const url = new URL(
       `https://api.github.com/repos/${encodeURIComponent(this.config.owner)}/${encodeURIComponent(this.config.repo)}/contents${path ? "/" + path.split("/").map(encodeURIComponent).join("/") : ""}`
     );
     if (!body) url.searchParams.set("ref", this.config.branch);
     const response = await this.fetch(url, {
-      method,
+      method: body ? "PUT" : "GET",
       headers: {
         Authorization: `token ${this.config.token}`,
         "Content-Type": "application/json",
@@ -103,37 +103,15 @@ class GithubSyncProvider implements SyncProvider {
     this.pending = result;
     return result;
   }
-  private async remove(name: string) {
-    const path = this.path(name);
-    let sha: string | undefined;
-    for (let attempt = 0; ; attempt++) {
-      try {
-        const entry = await this.request(path, undefined, true);
-        if (Array.isArray(entry) || entry.type !== "file" || entry.path !== path || !entry.sha)
-          throw new Error("REPLICA_DELETE_INVALID");
-        // 分支上其他文件的提交可以重试，目标内容变化后不能沿用旧删除授权。
-        if (sha && sha !== entry.sha) throw new Error("REPLICA_DELETE_CONFLICT");
-        sha = entry.sha;
-        await this.request(
-          path,
-          { message: "Delete " + name, branch: this.config.branch, sha },
-          false,
-          "DELETE"
-        );
-        return;
-      } catch (error) {
-        if (isMissing(error)) return;
-        const status =
-          error && typeof error === "object" ? Reflect.get(error, "status") : undefined;
-        if (status === 403) throw new Error("REPLICA_DELETE_FORBIDDEN");
-        if (attempt >= 2 || (status !== 409 && status !== 422)) throw error;
-      }
-    }
-  }
   async deleteObjects(names: readonly string[]) {
     const deleted = deletionNames(names, this.prefix);
     return this.write(async () => {
-      for (const name of deleted) await this.remove(name);
+      if (deleted.length)
+        await deleteGithubFiles(
+          this.config,
+          this.fetch,
+          deleted.map(name => this.path(name))
+        );
       return { deleted };
     });
   }
